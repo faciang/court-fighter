@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>法庭格鬥：三庭決勝</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#11131a;color:#fff;font-family:"Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif}
+body{display:flex;flex-direction:column;align-items:center;justify-content:center}
+canvas{display:block;max-width:100vw;max-height:100vh;width:auto;height:auto;background:#1c1b20;box-shadow:0 0 50px #000;flex:0 1 auto}
+#help{position:fixed;left:12px;bottom:10px;padding:8px 11px;border-radius:7px;background:#08090dcc;border:1px solid #d6b66a66;color:#f5eee0;font-size:13px;z-index:3}
+#touch{display:none;width:100%;height:148px;flex:0 0 148px;background:linear-gradient(#11131a,#08090d);border-top:1px solid #d6b66a55;box-sizing:border-box;padding:10px 14px 12px;justify-content:space-between;align-items:center;gap:16px;z-index:4}
+.touchGroup{display:grid;pointer-events:auto}
+#movePad{grid-template-columns:56px 56px 56px;grid-template-rows:54px 54px;gap:5px}
+#movePad button:nth-child(1){grid-column:2;grid-row:1}
+#movePad button:nth-child(2){grid-column:1;grid-row:2}
+#movePad button:nth-child(3){grid-column:2;grid-row:2}
+#movePad button:nth-child(4){grid-column:3;grid-row:2}
+#actionPad{grid-template-columns:64px 64px;grid-template-rows:54px 54px;gap:7px}
+.touchBtn{border:1px solid #e7d39a88;background:#20232dcc;color:#fff;border-radius:13px;font-size:17px;font-weight:700;box-shadow:0 3px 8px #0007;touch-action:none;user-select:none;-webkit-user-select:none}
+.touchBtn:active,.touchBtn.active{transform:scale(.96);background:#4a5062}
+@media (pointer:coarse),(max-width:900px){
+ body{justify-content:flex-start}
+ #help{display:none}
+ #touch{display:flex}
+ canvas{width:100vw;height:auto;max-height:calc(100dvh - 148px);object-fit:contain;box-shadow:none;margin:auto 0}
+}
+@media (pointer:coarse) and (orientation:landscape){
+ #touch{height:104px;flex-basis:104px;padding:5px 18px}
+ canvas{max-height:calc(100dvh - 104px)}
+ #movePad{grid-template-columns:48px 48px 48px;grid-template-rows:44px 44px;gap:4px}
+ #actionPad{grid-template-columns:58px 58px;grid-template-rows:44px 44px;gap:5px}
+ .touchBtn{font-size:15px;border-radius:10px}
+}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<div id="help">←/→ 移動　↑ 跳躍　↓ 防禦　A 輕攻擊　S 重攻擊　D 必殺技　W 拾取／放下　E 重開</div>
+<div id="touch">
+  <div id="movePad" class="touchGroup">
+    <button class="touchBtn" data-action="jump">跳</button>
+    <button class="touchBtn" data-action="left">←</button>
+    <button class="touchBtn" data-action="block">防</button>
+    <button class="touchBtn" data-action="right">→</button>
+  </div>
+  <div id="actionPad" class="touchGroup">
+    <button class="touchBtn" data-action="light">輕</button>
+    <button class="touchBtn" data-action="heavy">重</button>
+    <button class="touchBtn" data-action="pickup">拿</button>
+    <button class="touchBtn" data-action="special">必殺</button>
+  </div>
+</div>
+<script>
+"use strict";
+const c=document.getElementById("c"),ctx=c.getContext("2d");
+ctx.imageSmoothingEnabled=true;
+const W=960,H=540,FLOOR=438,GRAVITY=.72;
+const keys=Object.create(null),pressed=Object.create(null);
+addEventListener("keydown",e=>{
+ const k=e.key.toLowerCase();
+ if(!keys[k])pressed[k]=true;
+ keys[k]=true;
+ if([" ","arrowup","arrowdown","arrowleft","arrowright"].includes(k))e.preventDefault();
+});
+addEventListener("keyup",e=>keys[e.key.toLowerCase()]=false);
+const touchKeyMap={jump:"arrowup",left:"arrowleft",block:"arrowdown",right:"arrowright",light:"a",heavy:"s",special:"d",pickup:"w"};
+document.querySelectorAll(".touchBtn").forEach(btn=>{
+ const k=touchKeyMap[btn.dataset.action];
+ const down=e=>{e.preventDefault();if(!keys[k])pressed[k]=true;keys[k]=true;btn.classList.add("active");try{btn.setPointerCapture(e.pointerId)}catch(_){}};
+ const up=e=>{e.preventDefault();keys[k]=false;btn.classList.remove("active")};
+ btn.addEventListener("pointerdown",down);btn.addEventListener("pointerup",up);btn.addEventListener("pointercancel",up);btn.addEventListener("pointerleave",up);
+});
+
+const legalLines=["對造應舉證","容後具狀補陳","詳如書狀所載","全部否認","均屬臨訟卸責之詞","爭執形式真正","退萬步言","我方很有誠意","這是當事人的意思","爭執因果關係","對造請求無必要性","我方主張至為灼然","我方才是被害人"];
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const approach=(v,t,s)=>v<t?Math.min(t,v+s):Math.max(t,v-s);
+const overlap=(a,b)=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;
+
+let shake=0,freeze=0,timer=99*60;
+let state="title",levelIndex=0,transitionTimer=0,selectedUpgrade=0;
+let p1,p2,items=[],particles=[];
+let stats={damage:1,speed:1,meter:1,maxHp:100,weaponSpeed:1};
+let record={retries:0,blocks:0,weaponTypes:new Set(),specialFinish:false,remainingHp:0};
+
+const levels=[
+ {
+   title:"第一庭　民事法庭",
+   subtitle:"普通律師對決",
+   enemyName:"穩健型律師",
+   enemyHair:"#74402f",
+   enemyStyle:"soft",
+   enemyType:"steady",
+   scene:"civil",
+   itemDefs:[
+    {type:"book",x:128},{type:"chair",x:58},{type:"file",x:790},{type:"gavel",x:862}
+   ],
+   clearText:"第一審勝訴",
+   clearSub:"但對造已當庭表示：容後具狀補陳。"
+ },
+ {
+   title:"第二庭　準備程序",
+   subtitle:"狡猾的訴訟代理人",
+   enemyName:"技巧型律師",
+   enemyHair:"#9a9a9a",
+   enemyStyle:"swept",
+   enemyType:"tricky",
+   scene:"prep",
+   itemDefs:[
+    {type:"file",x:110},{type:"laptop",x:195},{type:"mic",x:740},{type:"officeChair",x:850}
+   ],
+   clearText:"爭點整理完成",
+   clearSub:"法官表示：本件辯論終結，下月宣判。"
+ },
+ {
+   title:"第三庭　重大案件法庭",
+   subtitle:"王牌律師",
+   enemyName:"王牌律師",
+   enemyHair:"#d6d6d6",
+   enemyStyle:"short",
+   enemyType:"boss",
+   scene:"grand",
+   itemDefs:[
+    {type:"judgments",x:95},{type:"evidenceBox",x:200},{type:"remote",x:755},{type:"benchChair",x:850}
+   ],
+   clearText:"最終辯論終結",
+   clearSub:"全案定讞。"
+ }
+];
+
+function roundedRect(x,y,w,h,r,fill,stroke=null,lw=1){
+ ctx.beginPath();ctx.roundRect(x,y,w,h,r);
+ if(fill){ctx.fillStyle=fill;ctx.fill()}
+ if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=lw;ctx.stroke()}
+}
+function shadowEllipse(x,y,rx,ry,a=.28){
+ ctx.save();ctx.globalAlpha=a;ctx.fillStyle="#000";ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2);ctx.fill();ctx.restore();
+}
+function burst(x,y,n=14,type="hit"){
+ for(let i=0;i<n;i++){const a=Math.random()*Math.PI*2,s=2+Math.random()*5;particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-1,life:24+Math.random()*16,type})}
+}
+function pop(x,y,text,color="#fff"){particles.push({x,y,vx:0,vy:-1.5,life:48,type:"text",text,color})}
+function weaponInfo(t){
+ const map={
+  book:{name:"六法全書",damage:16,reach:86,knock:9,launch:-3.6},
+  chair:{name:"木椅",damage:22,reach:103,knock:13,launch:-5},
+  file:{name:"厚重卷宗",damage:13,reach:78,knock:7,launch:-2.8},
+  gavel:{name:"法槌",damage:17,reach:70,knock:9,launch:-3},
+  laptop:{name:"筆記型電腦",damage:24,reach:80,knock:12,launch:-4.4},
+  mic:{name:"麥克風",damage:15,reach:104,knock:8,launch:-3},
+  officeChair:{name:"滑動辦公椅",damage:21,reach:115,knock:14,launch:-4.7},
+  judgments:{name:"判決書全集",damage:26,reach:95,knock:14,launch:-5.3},
+  evidenceBox:{name:"證物箱",damage:20,reach:90,knock:12,launch:-4},
+  remote:{name:"投影遙控器",damage:11,reach:130,knock:5,launch:-2},
+  benchChair:{name:"長條法檯椅",damage:29,reach:125,knock:16,launch:-6}
+ };
+ return map[t];
+}
+function makeItem(type,x){
+ const size={book:[34,44],chair:[52,78],file:[42,34],gavel:[40,30],laptop:[52,38],mic:[34,58],officeChair:[58,82],judgments:[48,56],evidenceBox:[58,48],remote:[24,42],benchChair:[72,82]}[type];
+ return {type,x,y:FLOOR-size[1],w:size[0],h:size[1],held:null,active:true};
+}
+function drawItemShape(it,x,y,rot=0){
+ ctx.save();ctx.translate(x,y);ctx.rotate(rot);
+ const t=it.type;
+ if(t==="book"||t==="judgments"){
+   const w=t==="judgments"?42:30,h=t==="judgments"?50:42;
+   roundedRect(-w/2,-h/2,w,h,4,t==="judgments"?"#5a2330":"#16483d","#d7ba57",2);
+   ctx.fillStyle="#e1c45e";ctx.fillRect(-w/2+5,-h/2+4,3,h-8);
+   ctx.font="bold 11px Microsoft JhengHei";ctx.textAlign="center";ctx.fillText(t==="judgments"?"判決":"六法",0,-2);ctx.fillText(t==="judgments"?"全集":"全書",0,13);
+ }else if(t==="chair"||t==="officeChair"||t==="benchChair"){
+   const w=t==="benchChair"?64:t==="officeChair"?50:44,h=t==="benchChair"?58:44;
+   ctx.strokeStyle="#654027";ctx.lineWidth=7;ctx.lineCap="round";ctx.strokeRect(-w/2,-h/2,w,h);
+   ctx.fillStyle="#8a5937";roundedRect(-w/2-3,h/2-5,w+6,11,3,"#8a5937","#51301e",2);
+   ctx.beginPath();ctx.moveTo(-w/2+5,h/2+6);ctx.lineTo(-w/2,h/2+30);ctx.moveTo(w/2-5,h/2+6);ctx.lineTo(w/2,h/2+30);ctx.stroke();
+   if(t==="officeChair"){ctx.fillStyle="#444";ctx.beginPath();ctx.arc(-w/2,h/2+31,5,0,Math.PI*2);ctx.arc(w/2,h/2+31,5,0,Math.PI*2);ctx.fill()}
+ }else if(t==="file"){
+   roundedRect(-20,-15,40,30,3,"#8bb18d","#45624a",2);ctx.fillStyle="#dfe9d9";ctx.fillRect(-15,-10,30,5);ctx.fillStyle="#607761";ctx.font="bold 10px sans-serif";ctx.fillText("卷",0,9);
+ }else if(t==="gavel"){
+   ctx.fillStyle="#744729";roundedRect(-16,-7,32,14,4,"#744729","#4b2d1b",2);ctx.fillRect(10,-3,28,6);
+ }else if(t==="laptop"){
+   roundedRect(-24,-15,48,30,3,"#303844","#16191f",2);ctx.fillStyle="#788799";ctx.fillRect(-18,-10,36,19);ctx.fillStyle="#1b1d23";ctx.fillRect(-26,15,52,5);
+ }else if(t==="mic"){
+   ctx.strokeStyle="#272a30";ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(0,18);ctx.lineTo(0,-18);ctx.stroke();ctx.fillStyle="#444a55";ctx.beginPath();ctx.ellipse(0,-22,10,6,0,0,Math.PI*2);ctx.fill();
+ }else if(t==="evidenceBox"){
+   roundedRect(-28,-22,56,44,4,"#7a5b39","#4c3521",3);ctx.fillStyle="#d8c190";ctx.fillRect(-18,-8,36,16);ctx.fillStyle="#5e452c";ctx.font="bold 11px sans-serif";ctx.fillText("證物",0,4);
+ }else if(t==="remote"){
+   roundedRect(-9,-20,18,40,5,"#252930","#0e1014",2);ctx.fillStyle="#d33";ctx.beginPath();ctx.arc(0,-11,3,0,Math.PI*2);ctx.fill();ctx.fillStyle="#8aa6c8";ctx.fillRect(-4,-2,8,15);
+ }
+ ctx.restore();
+}
+function drawGroundItem(it){
+ if(!it.active||it.held)return;
+ ctx.save();ctx.globalAlpha=.16+.05*Math.sin(performance.now()/170);ctx.fillStyle="#ffe084";ctx.beginPath();ctx.ellipse(it.x+it.w/2,FLOOR-7,it.w*.8,10,0,0,Math.PI*2);ctx.fill();ctx.restore();
+ drawItemShape(it,it.x+it.w/2,it.y+it.h/2,-.05);
+}
+function drawFace(cx,cy,scale,hair,skin,style="short"){
+ ctx.save();ctx.translate(cx,cy);ctx.scale(scale,scale);
+ roundedRect(-7,13,14,12,3,skin);
+ ctx.fillStyle=skin;ctx.beginPath();ctx.ellipse(-16,0,4,6,0,0,Math.PI*2);ctx.ellipse(16,0,4,6,0,0,Math.PI*2);ctx.fill();
+ ctx.beginPath();ctx.moveTo(-15,-10);ctx.quadraticCurveTo(-17,5,-10,14);ctx.quadraticCurveTo(0,21,10,14);ctx.quadraticCurveTo(17,5,15,-10);ctx.quadraticCurveTo(0,-20,-15,-10);ctx.fill();
+ ctx.fillStyle=hair;ctx.beginPath();
+ if(style==="swept"){ctx.moveTo(-16,-7);ctx.quadraticCurveTo(-13,-22,1,-22);ctx.quadraticCurveTo(17,-21,18,-6);ctx.quadraticCurveTo(9,-13,2,-10);ctx.quadraticCurveTo(-6,-4,-16,-7);ctx.fill();ctx.beginPath();ctx.moveTo(4,-18);ctx.quadraticCurveTo(16,-17,17,-5);ctx.lineTo(12,4);ctx.lineTo(9,-9);ctx.fill()}
+ else if(style==="soft"){ctx.moveTo(-17,-6);ctx.quadraticCurveTo(-14,-22,0,-23);ctx.quadraticCurveTo(16,-22,17,-5);ctx.lineTo(12,2);ctx.lineTo(10,-10);ctx.quadraticCurveTo(1,-5,-10,-10);ctx.lineTo(-12,4);ctx.fill()}
+ else{ctx.moveTo(-17,-7);ctx.quadraticCurveTo(-14,-22,0,-23);ctx.quadraticCurveTo(14,-22,18,-8);ctx.lineTo(12,-3);ctx.quadraticCurveTo(4,-11,-10,-8);ctx.lineTo(-12,3);ctx.fill()}
+ ctx.strokeStyle="#342a2a";ctx.lineWidth=1.7;ctx.beginPath();ctx.moveTo(-10,-1);ctx.lineTo(-3,-2);ctx.moveTo(3,-2);ctx.lineTo(10,-1);ctx.stroke();
+ ctx.fillStyle="#20232a";ctx.beginPath();ctx.ellipse(-6,2,2.2,1.5,0,0,Math.PI*2);ctx.ellipse(6,2,2.2,1.5,0,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(-5.4,1.5,.6,0,Math.PI*2);ctx.arc(6.6,1.5,.6,0,Math.PI*2);ctx.fill();
+ ctx.strokeStyle="#824a4e";ctx.beginPath();ctx.moveTo(-4,12);ctx.quadraticCurveTo(0,14,4,12);ctx.stroke();
+ ctx.restore();
+}
+function drawSeatedStaff(x,y,role){
+ ctx.save();shadowEllipse(x,y+57,38,8,.18);roundedRect(x-35,y-22,70,78,10,"#1c1f24","#0e1013",3);roundedRect(x-29,y-15,58,62,8,"#2a2d33");
+ const body=role==="attendant"?"#263d59":role==="judge"?"#151a23":"#272b35";roundedRect(x-27,y+11,54,48,10,body);
+ if(role==="judge"){ctx.fillStyle="#35689f";ctx.fillRect(x-27,y+15,8,42);ctx.fillRect(x+19,y+15,8,42)}
+ drawFace(x,y,1.12,role==="clerk"?"#32272c":"#37312d","#e8b58d",role==="clerk"?"soft":"short");ctx.restore();
+}
+function wood(x,y,w,h){
+ const g=ctx.createLinearGradient(x,y,x,y+h);g.addColorStop(0,"#b47a4d");g.addColorStop(.5,"#8f5938");g.addColorStop(1,"#603921");roundedRect(x,y,w,h,4,g,"#4a2b1b",2);
+}
+function drawCourt(scene){
+ const ceil=ctx.createLinearGradient(0,0,0,100);ceil.addColorStop(0,"#f4f1ec");ceil.addColorStop(1,"#ddd5ca");ctx.fillStyle=ceil;ctx.fillRect(0,0,W,108);
+ ctx.fillStyle=scene==="grand"?"#ddd7cf":"#e7dfd4";ctx.fillRect(0,108,W,330);
+ const bg=ctx.createLinearGradient(180,70,780,300);bg.addColorStop(0,scene==="prep"?"#a88e72":"#bd875e");bg.addColorStop(1,scene==="grand"?"#6f4736":"#8a5a3d");ctx.fillStyle=bg;ctx.fillRect(185,70,590,260);
+ ctx.fillStyle="#f1eee6";ctx.beginPath();ctx.arc(480,110,39,0,Math.PI*2);ctx.fill();ctx.strokeStyle="#526b8c";ctx.lineWidth=6;ctx.stroke();
+ wood(220,233,520,100);wood(268,203,424,43);
+ if(scene==="grand"){drawSeatedStaff(400,161,"judge");drawSeatedStaff(480,151,"judge");drawSeatedStaff(560,161,"judge")}else drawSeatedStaff(480,161,"judge");
+ drawSeatedStaff(350,181,"clerk");drawSeatedStaff(610,181,"attendant");
+ wood(385,328,190,83);
+ if(scene==="prep"){wood(45,350,280,84);wood(635,350,280,84)}else{wood(28,350,235,84);wood(697,350,235,84)}
+ if(scene==="grand"){ctx.fillStyle="#4d3d34";for(let i=0;i<8;i++)roundedRect(90+i*100,285,62,38,6,"#4d3d34","#2e211b",2)}
+ const fg=ctx.createLinearGradient(0,FLOOR,0,H);fg.addColorStop(0,"#ddd3c6");fg.addColorStop(1,"#c6b7a5");ctx.fillStyle=fg;ctx.fillRect(0,FLOOR,W,H-FLOOR);
+ ctx.strokeStyle="#b2a393";ctx.lineWidth=2;for(let x=0;x<W;x+=64){ctx.beginPath();ctx.moveTo(x,FLOOR);ctx.lineTo(x,H);ctx.stroke()}for(let y=FLOOR;y<H;y+=34){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+}
+
+class Fighter{
+ constructor(o){Object.assign(this,{x:185,y:FLOOR-142,w:70,h:142,vx:0,vy:0,dir:1,hp:100,maxHp:100,meter:0,grounded:true,state:"idle",stateTime:0,frame:0,hitstun:0,blockstun:0,attack:null,attackHit:false,ai:false,name:"律師一",robe:"#111318",robeLight:"#252932",trim:"#f2f2ee",hair:"#253355",skin:"#efbc93",style:"swept",shoe:"#171d31",held:null,flash:0,speech:"",speechTimer:0,nextSpeech:180+Math.random()*240,enemyType:"steady",phase2:false},o)}
+ hurt(){return{x:this.x+10,y:this.y+7,w:this.w-20,h:this.h-7}}
+ maybeSpeak(){if(this.speechTimer>0){this.speechTimer--;return}this.nextSpeech--;if(this.nextSpeech<=0){this.speech=legalLines[Math.floor(Math.random()*legalLines.length)];this.speechTimer=60;this.nextSpeech=150+Math.random()*300}}
+ attackBox(){if(!this.attack)return null;const a=this.attack;if(this.stateTime<a.start||this.stateTime>a.end)return null;return{x:this.dir>0?this.x+this.w-3:this.x-a.reach+3,y:this.y+a.y,w:a.reach,h:a.h}}
+ pickup(){
+   if(this.held){this.held.held=null;this.held.x=this.x+(this.dir>0?this.w+8:-this.held.w-8);this.held.y=FLOOR-this.held.h;this.held=null;return}
+   let best=null,bd=95;for(const it of items)if(it.active&&!it.held){const d=Math.abs((it.x+it.w/2)-(this.x+this.w/2));if(d<bd){bd=d;best=it}}
+   if(best){this.held=best;best.held=this;if(!this.ai)record.weaponTypes.add(best.type);pop(this.x+35,this.y-12,"取得「"+weaponInfo(best.type).name+"」","#ffe276")}
+ }
+ startAttack(type){
+   if(this.attack||this.hitstun||this.blockstun||this.state==="ko")return;
+   let a;
+   if(this.held&&(type==="light"||type==="heavy")){
+     const s=weaponInfo(this.held.type),heavy=type==="heavy",spd=this.ai?1:stats.weaponSpeed;
+     a={type:"weapon",start:Math.round((heavy?10:6)/spd),end:Math.round((heavy?17:11)/spd),total:Math.round((heavy?34:23)/spd),damage:(heavy?s.damage:s.damage-5)*(this.ai?1:stats.damage),chip:2,reach:s.reach,y:20,h:72,knock:s.knock,launch:s.launch,meterGain:15};
+   }else{
+     a={
+      light:{type:"light",start:5,end:9,total:18,damage:7*(this.ai?1:stats.damage),chip:1,reach:60,y:32,h:43,knock:4.7,launch:-1.8,meterGain:8},
+      heavy:{type:"heavy",start:10,end:15,total:31,damage:13*(this.ai?1:stats.damage),chip:2,reach:78,y:20,h:60,knock:8,launch:-3.1,meterGain:13},
+      special:{type:"special",start:14,end:25,total:46,damage:23*(this.ai?1:stats.damage),chip:5,reach:130,y:10,h:84,knock:14,launch:-5.5,meterGain:0}
+     }[type];
+   }
+   if(type==="special"){if(this.meter<100)return;this.meter=0;pop(this.x+35,this.y-20,this.ai&&this.enemyType==="boss"?"最高法院見解！":"異議！","#ffe36b")}
+   this.attack=a;this.attackHit=false;this.state="attack";this.stateTime=0;
+ }
+ receive(att,a){
+   const block=this.state==="block"&&this.grounded&&this.dir===-Math.sign(att.x-this.x);
+   if(block){this.hp=clamp(this.hp-a.chip,0,this.maxHp);this.blockstun=9;this.vx=att.dir*a.knock*.35;burst(this.x+35,this.y+48,8,"block");if(!this.ai)record.blocks++}
+   else{this.hp=clamp(this.hp-a.damage,0,this.maxHp);this.hitstun=a.type==="special"?27:(a.type==="weapon"?21:(a.type==="heavy"?18:11));this.vx=att.dir*a.knock;this.vy=a.launch;this.flash=7;burst(this.x+35,this.y+48,a.type==="special"?26:16);pop(this.x+35,this.y+4,"-"+Math.round(a.damage),"#ff7c90");att.meter=clamp(att.meter+a.meterGain*(att.ai?1:stats.meter),0,100);this.meter=clamp(this.meter+a.damage*1.6,0,100);shake=Math.max(shake,a.type==="special"?14:(a.type==="weapon"?10:6));freeze=a.type==="special"?5:3}
+   if(this.hp<=0){this.state="ko";this.hitstun=9999;this.vy=-7;if(!att.ai&&a.type==="special")record.specialFinish=true}
+ }
+ controls(){
+   if(pressed["w"])this.pickup();
+   if(keys["arrowdown"]&&this.grounded){this.state="block";this.vx=approach(this.vx,0,1.2);return}
+   const m=(keys["arrowright"]?1:0)-(keys["arrowleft"]?1:0);this.vx=approach(this.vx,m*5.1*stats.speed,.9);this.state=m?"walk":"idle";
+   if(pressed["arrowup"]&&this.grounded){this.vy=-13*stats.speed;this.grounded=false;this.state="jump"}
+   if(pressed["a"])this.startAttack("light");if(pressed["s"])this.startAttack("heavy");if(pressed["d"])this.startAttack("special");
+ }
+ aiControls(op){
+   const dx=op.x-this.x,d=Math.abs(dx);this.aiTimer=(this.aiTimer||0)-1;
+   if(this.enemyType==="boss"&&!this.phase2&&this.hp<this.maxHp*.4){this.phase2=true;this.speech="退萬步言，縱使原告所述為真……";this.speechTimer=120;transitionTimer=90}
+   if(this.aiTimer<=0){
+     let base=this.enemyType==="tricky"?14:this.enemyType==="boss"?(this.phase2?12:18):22;
+     this.aiTimer=base+Math.random()*32;const r=Math.random();
+     if(this.enemyType==="tricky")this.aiMode=r<.2?"retreat":r<.38?"jump":r<.55?"guard":r<.73?"approach":"attack";
+     else if(this.enemyType==="boss")this.aiMode=r<.2?"observe":r<.42?"guard":r<.62?"counter":r<.78?"approach":"attack";
+     else this.aiMode=r<.25?"observe":r<.44?"retreat":r<.62?"guard":r<.8?"approach":"attack";
+   }
+   if(!this.held&&Math.random()<(this.enemyType==="tricky"?.008:.004))this.pickup();
+   if(op.attack&&d<125&&Math.random()<(this.enemyType==="boss"?.78:.6)&&this.grounded){this.state="block";this.vx*=.55;return}
+   if(this.aiMode==="observe"){this.vx=approach(this.vx,0,.45);this.state="idle";if(d<78)this.vx=approach(this.vx,-Math.sign(dx)*2.2,.35);return}
+   if(this.aiMode==="retreat"){this.vx=approach(this.vx,-Math.sign(dx)*2.7,.4);this.state="walk";return}
+   if(this.aiMode==="jump"){if(this.grounded){this.vy=-11;this.grounded=false}this.vx=approach(this.vx,Math.sign(dx)*2.5,.4);return}
+   if(this.aiMode==="guard"||this.aiMode==="counter"){this.state=this.grounded?"block":"idle";this.vx=approach(this.vx,0,.5);if(this.aiMode==="counter"&&op.attack&&d<100&&this.aiTimer<8)this.startAttack("heavy");return}
+   if(this.aiMode==="approach"){if(d>105){this.vx=approach(this.vx,Math.sign(dx)*(this.enemyType==="boss"&&this.phase2?3.5:2.7),.42);this.state="walk"}else{this.vx=approach(this.vx,0,.55);this.state="idle"}return}
+   if(d>115){this.vx=approach(this.vx,Math.sign(dx)*(this.enemyType==="tricky"?3.1:2.5),.4);this.state="walk"}else{this.vx=approach(this.vx,0,.6);this.state="idle";if(this.aiTimer<8){const r=Math.random();if(this.meter>=100&&r<(this.enemyType==="boss"?.28:.16))this.startAttack("special");else if(r<.55)this.startAttack("light");else if(r<.82)this.startAttack("heavy");else this.aiMode="retreat"}}
+ }
+ update(op){
+   this.frame++;this.flash=Math.max(0,this.flash-1);this.maybeSpeak();
+   if(this.state==="ko"){this.vy+=GRAVITY;this.x+=this.vx;this.y+=this.vy;this.vx*=.96;if(this.y+this.h>FLOOR){this.y=FLOOR-this.h;this.vy=0}return}
+   if(this.hitstun>0){this.hitstun--;this.state="hit"}else if(this.blockstun>0){this.blockstun--;this.state="block"}else if(this.attack){this.stateTime++;const b=this.attackBox();if(b&&!this.attackHit&&overlap(b,op.hurt())){this.attackHit=true;op.receive(this,this.attack)}if(this.stateTime>=this.attack.total){this.attack=null;this.state="idle";this.stateTime=0}}else{this.stateTime++;this.ai?this.aiControls(op):this.controls()}
+   if(!this.attack&&!this.hitstun&&!this.blockstun)this.dir=op.x>this.x?1:-1;
+   this.vy+=GRAVITY;this.x+=this.vx;this.y+=this.vy;this.vx*=this.grounded?.78:.95;
+   if(this.y+this.h>=FLOOR){this.y=FLOOR-this.h;this.vy=0;this.grounded=true}else this.grounded=false;
+   this.x=clamp(this.x,26,W-this.w-26);
+   if(this.held){this.held.x=this.x+(this.dir>0?this.w-3:-this.held.w+3);this.held.y=this.y+41}
+ }
+ draw(){
+   const x=Math.round(this.x),y=Math.round(this.y),bob=this.state==="walk"&&this.grounded?Math.sin(this.frame*.75)*2:(this.state==="idle"?Math.sin(this.frame*.08)*1.2:0);
+   ctx.save();if(this.flash&&this.flash%2)ctx.globalAlpha=.42;if(this.state==="ko"){ctx.translate(x+35,y+71);ctx.rotate(this.dir*.92);ctx.translate(-35,-71)}else ctx.translate(x,y+bob);
+   shadowEllipse(35,137,29,7,.34);
+   roundedRect(14,99,17,35,5,"#171a22");roundedRect(39,99,17,35,5,"#171a22");roundedRect(8,127,27,10,5,this.shoe);roundedRect(36,127,27,10,5,this.shoe);
+   ctx.fillStyle=this.robe;ctx.beginPath();ctx.moveTo(12,49);ctx.lineTo(58,49);ctx.lineTo(64,111);ctx.lineTo(52,125);ctx.lineTo(35,114);ctx.lineTo(18,125);ctx.lineTo(6,111);ctx.closePath();ctx.fill();
+   roundedRect(2,60,18,48,8,this.robe);roundedRect(50,60,18,48,8,this.robe);ctx.strokeStyle=this.trim;ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(13,54);ctx.lineTo(17,106);ctx.moveTo(57,54);ctx.lineTo(53,106);ctx.stroke();
+   ctx.fillStyle="#f2f1ed";ctx.beginPath();ctx.moveTo(25,48);ctx.lineTo(35,65);ctx.lineTo(45,48);ctx.fill();ctx.fillStyle="#a93649";ctx.beginPath();ctx.moveTo(32,54);ctx.lineTo(38,54);ctx.lineTo(40,79);ctx.lineTo(35,86);ctx.lineTo(30,79);ctx.closePath();ctx.fill();
+   drawFace(35,32,1.45,this.hair,this.skin,this.style);
+   let ext=0,up=0;if(this.attack&&this.stateTime>=this.attack.start-2&&this.stateTime<=this.attack.end){ext=this.attack.type==="special"?52:(this.attack.type==="weapon"?40:(this.attack.type==="heavy"?30:21));up=this.attack.type==="heavy"||this.attack.type==="weapon"?-9:0}
+   ctx.fillStyle=this.robe;if(this.dir>0){roundedRect(51,61+up,19+ext,19,8,this.robe)}else{roundedRect(-ext,61+up,19+ext,19,8,this.robe)}
+   if(this.held){ctx.save();ctx.translate(this.dir>0?72+ext:-4-ext,53+up);ctx.rotate(this.dir*(this.attack?.type==="weapon"?.7:.12));drawItemShape(this.held,0,0,0);ctx.restore()}
+   if(this.state==="block"){ctx.strokeStyle="#91e8ff";ctx.lineWidth=5;ctx.beginPath();ctx.arc(35,76,49,-1.25,1.25);ctx.stroke()}
+   if(this.attack?.type==="special"&&this.stateTime>=12&&this.stateTime<=27){const sx=this.dir>0?70:-132;ctx.globalAlpha=.72;roundedRect(sx,23,128,78,18,"#fff1a6");ctx.globalAlpha=1;ctx.fillStyle="#782321";ctx.font="bold 22px Microsoft JhengHei";ctx.textAlign="center";ctx.fillText(this.ai&&this.enemyType==="boss"?"最高法院見解！":"異議！",sx+64,70)}
+   if(this.speechTimer>0&&this.speech){ctx.save();ctx.globalAlpha=Math.min(1,this.speechTimer/8);ctx.font="bold 15px Microsoft JhengHei";const tw=Math.min(250,ctx.measureText(this.speech).width+26);const bx=35-tw/2,by=-34;roundedRect(bx,by,tw,30,8,"#fffdf7","#22252b",2);ctx.fillStyle="#1b1d22";ctx.textAlign="center";ctx.fillText(this.speech,35,by+20);ctx.restore()}
+   ctx.restore();
+ }
+}
+
+function startLevel(i){
+ levelIndex=i;const L=levels[i];
+ items=L.itemDefs.map(d=>makeItem(d.type,d.x));
+ p1=new Fighter({x:180,name:"律師一",maxHp:stats.maxHp,hp:stats.maxHp,hair:"#2e3f68",style:"swept",shoe:"#171d31"});
+ p2=new Fighter({x:710,name:L.enemyName,maxHp:i===2?135:100,hp:i===2?135:100,hair:L.enemyHair,style:L.enemyStyle,shoe:i===1?"#777":"#5d321f",ai:true,dir:-1,enemyType:L.enemyType});
+ timer=99*60;state="intro";transitionTimer=150;particles=[];
+}
+function restartGame(){stats={damage:1,speed:1,meter:1,maxHp:100,weaponSpeed:1};record={retries:0,blocks:0,weaponTypes:new Set(),specialFinish:false,remainingHp:0};startLevel(0)}
+function applyUpgrade(i){
+ const opts=[
+  ()=>stats.damage*=1.08,
+  ()=>stats.speed*=1.08,
+  ()=>stats.meter*=1.22,
+  ()=>stats.maxHp+=20,
+  ()=>stats.weaponSpeed*=1.15
+ ];
+ opts[i]();startLevel(levelIndex+1);
+}
+const upgrades=[
+ {name:"口才訓練",desc:"所有攻擊傷害增加 8%"},
+ {name:"臨場反應",desc:"移動與跳躍速度增加"},
+ {name:"法學素養",desc:"心證能量累積加快"},
+ {name:"抗壓訓練",desc:"最大生命值增加 20"},
+ {name:"卷宗搬運",desc:"場地武器出手更快"}
+];
+
+function drawBar(x,y,w,h,val,max,c1,c2,flip=false){
+ roundedRect(x,y,w,h,7,"#14161d","#d5b76c",2);roundedRect(x+5,y+5,w-10,h-10,4,"#292c34");
+ const fw=(w-12)*clamp(val/max,0,1);if(fw>0){const gx=flip?x+w-6-fw:x+6;const g=ctx.createLinearGradient(gx,y,gx+fw,y);g.addColorStop(0,c1);g.addColorStop(1,c2);roundedRect(gx,y+6,fw,h-12,3,g)}
+}
+function drawUI(){
+ drawBar(28,38,350,30,p1.hp,p1.maxHp,"#2fc77a","#83e6a8");drawBar(582,38,350,30,p2.hp,p2.maxHp,"#d94662","#ff8495",true);
+ ctx.font="bold 20px Microsoft JhengHei";ctx.fillStyle="#fff";ctx.textAlign="left";ctx.fillText("律師一",30,30);ctx.textAlign="right";ctx.fillText(p2.name,930,30);
+ drawBar(28,82,235,17,p1.meter,100,"#2b9bd0","#8be7ff");drawBar(697,82,235,17,p2.meter,100,"#a63d61","#ff82a2",true);
+ roundedRect(387,20,186,82,12,"#161820dd","#d5b76c",3);ctx.textAlign="center";ctx.fillStyle="#f7efe0";ctx.font="bold 24px Microsoft JhengHei";ctx.fillText("法官的心證",480,50);ctx.fillStyle="#ffe072";ctx.font="bold 34px Arial";ctx.fillText(Math.ceil(timer/60),480,88);
+ ctx.fillStyle="#f7efe0";ctx.font="bold 18px Microsoft JhengHei";ctx.fillText(levels[levelIndex].title,480,122);
+}
+function updateParticles(){for(let i=particles.length-1;i>=0;i--){const p=particles[i];p.life--;if(p.type!=="text"){p.vy+=.18;p.x+=p.vx;p.y+=p.vy;p.vx*=.97}else{p.x+=p.vx;p.y+=p.vy}if(p.life<=0)particles.splice(i,1)}}
+function drawParticles(){for(const p of particles){ctx.globalAlpha=clamp(p.life/20,0,1);if(p.type==="text"){ctx.fillStyle=p.color;ctx.font="bold 22px Microsoft JhengHei";ctx.textAlign="center";ctx.fillText(p.text,p.x,p.y)}else{ctx.fillStyle=p.type==="block"?"#92e9ff":"#ffe16d";ctx.beginPath();ctx.arc(p.x,p.y,3,0,Math.PI*2);ctx.fill()}}ctx.globalAlpha=1}
+
+function update(){
+ if(pressed["e"]){if(state==="title"||state==="ending")restartGame();else if(state==="fight"){record.retries++;startLevel(levelIndex)}}
+ if(freeze>0){freeze--;return}
+ if(state==="title"){if(pressed["a"]||pressed["s"]||pressed["d"]||pressed["w"]||pressed["arrowup"])startLevel(0);return}
+ if(state==="intro"){transitionTimer--;if(transitionTimer<=0)state="fight";return}
+ if(state==="fight"){
+   p1.update(p2);p2.update(p1);timer=Math.max(0,timer-1);
+   if(p1.hp<=0||timer<=0&&p1.hp<=p2.hp){state="gameover";transitionTimer=120}
+   else if(p2.hp<=0||timer<=0&&p1.hp>p2.hp){record.remainingHp+=p1.hp;state="clear";transitionTimer=150}
+ }else if(state==="clear"){
+   transitionTimer--;
+   if(transitionTimer<=0){if(levelIndex<2){state="upgrade";selectedUpgrade=0}else state="ending"}
+ }else if(state==="gameover"){
+   transitionTimer--;if(transitionTimer<=0||pressed["a"]||pressed["s"]||pressed["d"]){record.retries++;startLevel(levelIndex)}
+ }else if(state==="upgrade"){
+   if(pressed["arrowleft"])selectedUpgrade=(selectedUpgrade+4)%5;
+   if(pressed["arrowright"])selectedUpgrade=(selectedUpgrade+1)%5;
+   if(pressed["a"]||pressed["s"]||pressed["d"]||pressed["arrowup"])applyUpgrade(selectedUpgrade);
+ }
+ updateParticles();
+}
+
+function drawSleepingLawyer(x,y,scale=1){
+ ctx.save();
+ ctx.translate(x,y);
+ ctx.scale(scale,scale);
+
+ // bed
+ roundedRect(-160,10,320,74,18,"#705641","#3f2f25",3);
+ roundedRect(-150,0,300,64,16,"#e8edf4","#9aa6b8",3);
+ roundedRect(-148,34,296,28,12,"#cfd9e7");
+ roundedRect(-136,-2,78,46,12,"#f5f0e8","#b8b0a2",2);
+
+ // blanket
+ const g=ctx.createLinearGradient(-120,24,120,24);
+ g.addColorStop(0,"#8ca4cb");
+ g.addColorStop(1,"#6e88b5");
+ roundedRect(-108,18,214,44,18,g,"#587099",2);
+
+ // sleeping lawyer body
+ ctx.fillStyle="#111318";
+ ctx.beginPath();
+ ctx.moveTo(-60,14);
+ ctx.quadraticCurveTo(15,3,82,24);
+ ctx.lineTo(86,49);
+ ctx.lineTo(-42,50);
+ ctx.quadraticCurveTo(-72,37,-60,14);
+ ctx.fill();
+
+ // white trim on robe
+ ctx.strokeStyle="#f2f2ee";
+ ctx.lineWidth=3;
+ ctx.beginPath();
+ ctx.moveTo(-26,18);
+ ctx.quadraticCurveTo(-3,30,12,48);
+ ctx.moveTo(-2,16);
+ ctx.quadraticCurveTo(16,30,34,47);
+ ctx.stroke();
+
+ // tie
+ ctx.fillStyle="#a93649";
+ ctx.beginPath();
+ ctx.moveTo(6,20);ctx.lineTo(18,20);ctx.lineTo(22,37);ctx.lineTo(12,48);ctx.lineTo(2,37);ctx.closePath();
+ ctx.fill();
+
+ // arm on blanket
+ ctx.fillStyle="#e8b58d";
+ ctx.beginPath();
+ ctx.ellipse(78,32,16,9,0,0,Math.PI*2);
+ ctx.fill();
+
+ // head
+ drawFace(-84,20,1.45,"#2e3f68","#efbc93","swept");
+
+ // pillow shadow
+ ctx.globalAlpha=.10;
+ ctx.fillStyle="#000";
+ ctx.beginPath();
+ ctx.ellipse(-82,34,46,10,0,0,Math.PI*2);
+ ctx.fill();
+ ctx.globalAlpha=1;
+
+ // zzz
+ ctx.fillStyle="#dce7ff";
+ ctx.font="bold 30px Microsoft JhengHei";
+ ctx.fillText("Z",105,-2);
+ ctx.font="bold 22px Microsoft JhengHei";
+ ctx.fillText("Z",130,-20);
+ ctx.font="bold 16px Microsoft JhengHei";
+ ctx.fillText("Z",148,-34);
+
+ ctx.restore();
+}
+
+
+function getGeneralEnding(){
+ const score=record.remainingHp + record.blocks*8 + record.weaponTypes.size*26 + (record.specialFinish?34:0) - record.retries*60;
+ const endings=[
+  {
+   amount:"伍萬元",
+   title:"勉強勝訴",
+   line:"總算有個交代，先在法庭長椅上喘口氣。",
+   pose:"bench"
+  },
+  {
+   amount:"伍拾萬元",
+   title:"小有斬獲",
+   line:"喝口咖啡，開始回訊息給焦急的當事人。",
+   pose:"coffee"
+  },
+  {
+   amount:"貳佰萬元",
+   title:"穩穩拿下",
+   line:"抱著卷宗露出滿意笑容，今天算是交差了。",
+   pose:"files"
+  },
+  {
+   amount:"伍佰萬元",
+   title:"漂亮勝訴",
+   line:"高舉勝訴判決，忍不住在法院門口比了個勝利手勢。",
+   pose:"victory"
+  },
+  {
+   amount:"壹仟萬元",
+   title:"大獲全勝",
+   line:"終於可以先睡一下了……",
+   pose:"sleep"
+  }
+ ];
+ if(score<95)return endings[0];
+ if(score<165)return endings[1];
+ if(score<235)return endings[2];
+ if(score<310)return endings[3];
+ return endings[4];
+}
+function drawSimpleLawyerStanding(x,y,scale=1,mode="victory"){
+ ctx.save();
+ ctx.translate(x,y);
+ ctx.scale(scale,scale);
+ shadowEllipse(0,98,48,10,.24);
+ // legs and shoes
+ roundedRect(-28,34,18,44,6,"#171a22");roundedRect(10,34,18,44,6,"#171a22");
+ roundedRect(-34,76,30,12,6,mode==="coffee"?"#4b3220":"#171d31");
+ roundedRect(4,76,30,12,6,mode==="coffee"?"#4b3220":"#171d31");
+ // robe
+ ctx.fillStyle="#111318";
+ ctx.beginPath();
+ ctx.moveTo(-32,-8);ctx.lineTo(32,-8);ctx.lineTo(42,54);ctx.lineTo(30,70);ctx.lineTo(0,58);ctx.lineTo(-30,70);ctx.lineTo(-42,54);ctx.closePath();
+ ctx.fill();
+ roundedRect(-42,4,18,44,8,"#111318");roundedRect(24,4,18,44,8,"#111318");
+ ctx.strokeStyle="#f2f2ee";ctx.lineWidth=3;
+ ctx.beginPath();ctx.moveTo(-28,-2);ctx.lineTo(-22,54);ctx.moveTo(28,-2);ctx.lineTo(22,54);ctx.stroke();
+ ctx.fillStyle="#f2f1ed";ctx.beginPath();ctx.moveTo(-8,-10);ctx.lineTo(0,7);ctx.lineTo(8,-10);ctx.fill();
+ ctx.fillStyle="#a93649";ctx.beginPath();ctx.moveTo(-4,-3);ctx.lineTo(4,-3);ctx.lineTo(6,18);ctx.lineTo(0,28);ctx.lineTo(-6,18);ctx.closePath();ctx.fill();
+ // head
+ drawFace(0,-26,1.48,"#2e3f68","#efbc93","swept");
+ // arms by pose
+ if(mode==="victory"){
+   roundedRect(-65,-6,31,15,8,"#111318");
+   roundedRect(34,-24,18,50,8,"#111318");
+   ctx.fillStyle="#efbc93";ctx.beginPath();ctx.ellipse(-66,1,8,7,0,0,Math.PI*2);ctx.fill();
+   ctx.beginPath();ctx.ellipse(43,-25,8,7,0,0,Math.PI*2);ctx.fill();
+   // judgment paper
+   roundedRect(56,-40,62,78,6,"#f8f5ec","#b8aa8c",2);
+   ctx.fillStyle="#777";ctx.fillRect(67,-25,40,4);ctx.fillRect(67,-12,40,4);ctx.fillRect(67,1,40,4);
+   ctx.fillStyle="#d64d62";ctx.font="bold 15px Microsoft JhengHei";ctx.fillText("勝訴",87,25);
+  }else if(mode==="files"){
+   roundedRect(-62,8,34,16,8,"#111318");
+   roundedRect(28,8,34,16,8,"#111318");
+   ctx.fillStyle="#efbc93";ctx.beginPath();ctx.ellipse(-60,15,8,7,0,0,Math.PI*2);ctx.ellipse(60,15,8,7,0,0,Math.PI*2);ctx.fill();
+   // files in arms
+   roundedRect(-52,12,104,28,6,"#8bb18d","#45624a",2);
+   ctx.fillStyle="#edf5e7";ctx.fillRect(-42,18,84,5);ctx.fillStyle="#607761";ctx.font="bold 14px Microsoft JhengHei";ctx.fillText("卷宗",0,35);
+  }else if(mode==="coffee"){
+   roundedRect(-58,18,30,15,8,"#111318");
+   roundedRect(30,6,18,28,8,"#111318");
+   ctx.fillStyle="#efbc93";ctx.beginPath();ctx.ellipse(-57,24,8,7,0,0,Math.PI*2);ctx.ellipse(45,10,8,7,0,0,Math.PI*2);ctx.fill();
+   roundedRect(55,-2,18,28,5,"#f6f1e8","#b7ac97",2);
+   ctx.strokeStyle="#8f7a5d";ctx.lineWidth=2;ctx.beginPath();ctx.arc(76,11,6,-1.2,1.2);ctx.stroke();
+   ctx.fillStyle="#6b4127";ctx.fillRect(57,2,14,6);
+   // phone
+   roundedRect(-84,18,18,30,5,"#252930","#0e1014",2);
+   ctx.fillStyle="#8aa6c8";ctx.fillRect(-79,24,8,12);
+  }
+ ctx.restore();
+}
+function drawLawyerBenchRest(x,y,scale=1){
+ ctx.save();
+ ctx.translate(x,y);
+ ctx.scale(scale,scale);
+ // bench
+ roundedRect(-145,34,290,34,10,"#845739","#4d2f1f",3);
+ roundedRect(-135,-2,270,42,10,"#9e6d46","#5f3b25",3);
+ shadowEllipse(0,72,120,10,.18);
+ // slumped lawyer
+ ctx.fillStyle="#111318";
+ roundedRect(-55,8,110,36,16,"#111318");
+ roundedRect(-86,6,36,14,7,"#111318");
+ roundedRect(50,22,36,14,7,"#111318");
+ roundedRect(-40,38,28,26,8,"#171a22");
+ roundedRect(6,38,28,26,8,"#171a22");
+ roundedRect(-46,58,36,10,6,"#171d31");
+ roundedRect(2,58,36,10,6,"#171d31");
+ ctx.strokeStyle="#f2f2ee";ctx.lineWidth=3;
+ ctx.beginPath();ctx.moveTo(-38,12);ctx.lineTo(-24,36);ctx.moveTo(-16,12);ctx.lineTo(0,36);ctx.stroke();
+ drawFace(-68,20,1.35,"#2e3f68","#efbc93","swept");
+ ctx.fillStyle="#a93649";ctx.beginPath();ctx.moveTo(-6,14);ctx.lineTo(4,14);ctx.lineTo(8,30);ctx.lineTo(0,40);ctx.lineTo(-8,30);ctx.closePath();ctx.fill();
+ ctx.restore();
+}
+
+function renderOverlay(){
+ if(state==="title"){
+   ctx.fillStyle="#000c";ctx.fillRect(0,0,W,H);ctx.textAlign="center";ctx.fillStyle="#ffe27b";ctx.font="bold 54px Microsoft JhengHei";ctx.fillText("法庭格鬥：三庭決勝",480,210);ctx.fillStyle="#fff";ctx.font="24px Microsoft JhengHei";ctx.fillText("按 A／S／D 或手機攻擊鍵開始",480,275);ctx.font="18px Microsoft JhengHei";ctx.fillText("三關、三種敵人、三種法庭戰術",480,315);
+ }else if(state==="intro"){
+   ctx.fillStyle="#000b";ctx.fillRect(0,0,W,H);ctx.textAlign="center";ctx.fillStyle="#ffe27b";ctx.font="bold 46px Microsoft JhengHei";ctx.fillText(levels[levelIndex].title,480,210);ctx.fillStyle="#fff";ctx.font="bold 28px Microsoft JhengHei";ctx.fillText(levels[levelIndex].subtitle,480,260);ctx.font="21px Microsoft JhengHei";ctx.fillText("對手："+levels[levelIndex].enemyName,480,305);
+ }else if(state==="clear"){
+   ctx.fillStyle="#000a";ctx.fillRect(0,0,W,H);ctx.textAlign="center";ctx.fillStyle="#ffe26d";ctx.font="bold 58px Microsoft JhengHei";ctx.fillText(levels[levelIndex].clearText,480,235);ctx.fillStyle="#fff";ctx.font="24px Microsoft JhengHei";ctx.fillText(levels[levelIndex].clearSub,480,290);
+ }else if(state==="gameover"){
+   ctx.fillStyle="#000b";ctx.fillRect(0,0,W,H);ctx.textAlign="center";ctx.fillStyle="#ff8295";ctx.font="bold 66px Microsoft JhengHei";ctx.fillText("敗訴……",480,250);ctx.fillStyle="#fff";ctx.font="22px Microsoft JhengHei";ctx.fillText("按任一攻擊鍵重新開庭",480,310);
+ }else if(state==="upgrade"){
+   ctx.fillStyle="#000d";ctx.fillRect(0,0,W,H);ctx.textAlign="center";ctx.fillStyle="#ffe27b";ctx.font="bold 42px Microsoft JhengHei";ctx.fillText("選擇一項能力強化",480,110);
+   upgrades.forEach((u,i)=>{const x=110+i*150,y=210,w=130,h=145;roundedRect(x,y,w,h,14,i===selectedUpgrade?"#4a5368":"#20242e",i===selectedUpgrade?"#ffe27b":"#777",3);ctx.fillStyle=i===selectedUpgrade?"#ffe27b":"#fff";ctx.font="bold 21px Microsoft JhengHei";ctx.fillText(u.name,x+w/2,y+48);ctx.fillStyle="#ddd";ctx.font="15px Microsoft JhengHei";wrapText(u.desc,x+w/2,y+84,110,20)});
+   ctx.fillStyle="#fff";ctx.font="18px Microsoft JhengHei";ctx.fillText("←／→ 選擇，A／S／D 確定",480,405);
+ }else if(state==="ending"){
+   const perfect=record.retries===0&&record.blocks>=5&&record.weaponTypes.size>=4&&record.specialFinish&&record.remainingHp>=160;
+   const general=getGeneralEnding();
+   const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,"#1d2534");g.addColorStop(1,"#0d1017");ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+   ctx.textAlign="center";ctx.fillStyle="#ffe27b";ctx.font="bold 44px Microsoft JhengHei";ctx.fillText(perfect?"完美結局：至為灼然":"主文",480,82);
+   ctx.fillStyle="#fff";ctx.font="bold 30px Microsoft JhengHei";
+   ctx.fillText("被告應給付原告新臺幣"+(perfect?"壹仟萬元":general.amount)+"。",480,145);
+   ctx.fillText("訴訟費用由被告負擔。",480,190);
+   ctx.font="22px Microsoft JhengHei";ctx.fillStyle="#d9d9d9";
+   ctx.fillText(perfect?"三名敗將齊聲：我們要上訴。":"結局評價："+general.title,480,244);
+   ctx.fillStyle="#ffe27b";ctx.font="bold 24px Microsoft JhengHei";
+   ctx.fillText(perfect?"你回頭說：全部否認。":general.line,480,280);
+
+   if(perfect){
+     drawSleepingLawyer(480,370,.92);
+   }else{
+     if(general.pose==="sleep") drawSleepingLawyer(480,370,.92);
+     else if(general.pose==="bench") drawLawyerBenchRest(480,392,.95);
+     else if(general.pose==="coffee") drawSimpleLawyerStanding(480,382,.98,"coffee");
+     else if(general.pose==="files") drawSimpleLawyerStanding(480,382,.98,"files");
+     else drawSimpleLawyerStanding(480,382,.98,"victory");
+   }
+
+   ctx.fillStyle="#bbb";ctx.font="18px Microsoft JhengHei";
+   ctx.fillText("按 E 重新開始",480,515);
+ }
+}
+function wrapText(text,x,y,maxWidth,lineHeight){
+ const chars=[...text];let line="",lines=[];for(const ch of chars){const test=line+ch;if(ctx.measureText(test).width>maxWidth&&line){lines.push(line);line=ch}else line=test}if(line)lines.push(line);lines.forEach((l,i)=>ctx.fillText(l,x,y+i*lineHeight));
+}
+function render(){
+ ctx.save();if(shake>0){ctx.translate((Math.random()-.5)*shake,(Math.random()-.5)*shake);shake*=.82;if(shake<.5)shake=0}
+ drawCourt(levels[levelIndex]?.scene||"civil");if(p1&&p2){items.forEach(drawGroundItem);p1.draw();p2.draw();drawParticles();drawUI()}ctx.restore();renderOverlay();
+}
+function loop(){update();render();for(const k in pressed)delete pressed[k];requestAnimationFrame(loop)}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
